@@ -169,7 +169,8 @@ jobs:
           mkdir -p artifacts/desktop
           find src-tauri/target/release/bundle -type f \( \
             -name '*.exe' -o -name '*.msi' -o \
-            -name '*.AppImage' -o -name '*.deb' -o \
+            \( -name '*.AppImage' ! -name 'linuxdeploy*' \) -o \
+            -name '*.deb' -o \
             -name '*.dmg' \
           \) -exec cp {} artifacts/desktop/ \;
           ls -lh artifacts/desktop/
