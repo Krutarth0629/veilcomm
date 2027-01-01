@@ -1,0 +1,40 @@
+{
+  "name": "veilcomm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-cost, end-to-end encrypted, ultra-low-latency private communication app (PWA + Tauri v2)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n signaling,web -c cyan,magenta \"npm --workspace @veilcomm/signaling run dev\" \"npm --workspace @veilcomm/web run dev\"",
+    "dev:signaling": "npm --workspace @veilcomm/signaling run dev",
+    "dev:web": "npm --workspace @veilcomm/web run dev",
+    "build": "npm --workspace @veilcomm/crypto run build && npm --workspace @veilcomm/signaling run build && npm --workspace @veilcomm/web run build",
+    "typecheck": "npm --workspace @veilcomm/crypto run typecheck && npm --workspace @veilcomm/signaling run typecheck && npm --workspace @veilcomm/web run typecheck",
+    "test": "npm --workspace @veilcomm/crypto run test && npm --workspace @veilcomm/signaling run test",
+    "lint": "eslint .",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "tauri:android:build": "tauri android build",
+    "deploy:signaling": "npm --workspace @veilcomm/signaling run deploy"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.21.0",
+    "@tauri-apps/cli": "^2.5.0",
+    "concurrently": "^9.1.2",
+    "eslint": "^9.21.0",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "globals": "^16.0.0",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.0",
+    "vitest": "^3.0.8",
+    "wrangler": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

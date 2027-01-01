@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: Secret & Hygiene Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Block forbidden files & leaked patterns
+        shell: bash
+        run: |
+          set -euo pipefail
+          BAD_FILES=$(git ls-files | grep -v '\.env\.example$' | grep -E '(^|/)\.env($|\.)|\.(keystore|jks|p12|pfx|pem|key)$|wrangler\.local\.toml$|(^|/)\.npmrc$' || true)
+          if [ -n "$BAD_FILES" ]; then
+            echo "::error::Forbidden secret/env files tracked in Git:"
+            echo "$BAD_FILES"
+            exit 1
+          fi
+          if git grep -nE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|cfut_[A-Za-z0-9_-]{20,}|[A-Za-z]:\\tools\\' -- ':!.github/workflows/ci.yml' ; then
+            echo "::error::Potential secret or hardcoded local host path detected."
+            exit 1
+          fi
+          echo "Secret & hygiene scan passed."
+
+  build-and-test:
+    name: Typecheck, Lint, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test (crypto + signaling)
+        run: npm run test
+
+      - name: Build (crypto + signaling + web PWA)
+        run: npm run build
+
+      - name: Cloudflare Worker dry-run
+        working-directory: apps/signaling
+        run: npx wrangler deploy --dry-run --outdir .wrangler-dry-run && rm -rf .wrangler-dry-run

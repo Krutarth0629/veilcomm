@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "types": ["vite/client"],
+    "paths": {
+      "@veilcomm/crypto": ["../../packages/crypto/src/index.ts"],
+      "@veilcomm/signaling-protocol": ["../signaling/src/protocol.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}

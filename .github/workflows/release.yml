@@ -1,0 +1,259 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Resolve Android SDK & NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          if [ -d "$SDK/ndk" ] && [ -n "$(ls -A "$SDK/ndk" 2>/dev/null || true)" ]; then
+            NDK_VER=$(ls "$SDK/ndk" | sort -V | tail -n 1)
+            echo "NDK_HOME=$SDK/ndk/$NDK_VER" >> "$GITHUB_ENV"
+          else
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35"
+            echo "NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install workspace dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build shared crypto package
+        run: npm --workspace @veilcomm/crypto run build
+
+      - name: Initialize Tauri Android project
+        shell: bash
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL || secrets.VITE_SIGNALING_URL || '' }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "src-tauri/gen/android" ]; then
+            npx tauri android init --ci
+          fi
+
+      - name: Build APK (release-signed if keystore secrets exist, else debug sideloadable)
+        shell: bash
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL || secrets.VITE_SIGNALING_URL || '' }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "Release keystore secrets detected — building & signing release APK via apksigner."
+            npx tauri android build --apk --target aarch64
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/veilcomm-release.jks"
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+            mkdir -p artifacts/android
+            for apk in $(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk'); do
+              out="artifacts/android/$(basename "$apk" .apk)-signed.apk"
+              "$APKSIGNER" sign \
+                --ks "$RUNNER_TEMP/veilcomm-release.jks" \
+                --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+                --ks-key-alias "$ANDROID_KEY_ALIAS" \
+                --key-pass "pass:${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" \
+                --out "$out" \
+                "$apk"
+              "$APKSIGNER" verify "$out"
+            done
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 not set — building debug-signed sideloadable APK."
+            npx tauri android build --apk --debug --target aarch64
+            mkdir -p artifacts/android
+            find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -exec cp {} artifacts/android/ \;
+          fi
+          ls -lh artifacts/android/
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: artifacts/android/*.apk
+          if-no-files-found: error
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-latest
+            platform: linux
+          - os: macos-latest
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libxdo-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install workspace dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build shared crypto package
+        run: npm --workspace @veilcomm/crypto run build
+
+      - name: Build Desktop installers via tauri-action
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL || secrets.VITE_SIGNALING_URL || '' }}
+        with:
+          projectPath: .
+          tauriScript: npx tauri
+
+      - name: Collect installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/desktop
+          find src-tauri/target/release/bundle -type f \( \
+            -name '*.exe' -o -name '*.msi' -o \
+            -name '*.AppImage' -o -name '*.deb' -o \
+            -name '*.dmg' \
+          \) -exec cp {} artifacts/desktop/ \;
+          ls -lh artifacts/desktop/
+
+      - name: Upload Desktop installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: artifacts/desktop/*
+          if-no-files-found: error
+
+  deploy-cloudflare:
+    name: Deploy to Cloudflare ($0 Free Tier)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Deploy Signaling Worker & Web PWA
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'veilcomm' }}
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL || secrets.VITE_SIGNALING_URL || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::notice::Skipping Cloudflare deploy — set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in GitHub Repository Secrets to enable automated $0 deployment."
+            exit 0
+          fi
+
+          npm ci --no-audit --no-fund
+          echo "Deploying signaling Worker (Durable Object)..."
+          (cd apps/signaling && npx wrangler deploy)
+
+          echo "Building web PWA bundle..."
+          npm run build
+
+          echo "Deploying PWA to Cloudflare Pages project '$CLOUDFLARE_PAGES_PROJECT'..."
+          npx wrangler pages deploy apps/web/dist \
+            --project-name "$CLOUDFLARE_PAGES_PROJECT" \
+            --branch main
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android, build-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Show release files
+        run: ls -lh release-assets/
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "name=VeilComm ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v0.1.0-manual-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "name=VeilComm Build #${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.name }}
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            Automated cloud builds of **VeilComm** ($0 E2EE private comms — Android APK, Windows, Linux, and macOS).
+
+            - **Android:** Sideload the `.apk` file directly (no Play Store required).
+            - **Windows / Linux / macOS:** Download your OS installer below. Note: unsigned community builds show an OS "unverified developer" prompt on first launch.
+            - **Web / iPhone PWA:** Open your Cloudflare Pages URL and tap **Share → Add to Home Screen**.
